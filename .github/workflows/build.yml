@@ -1,0 +1,339 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Create project and build
+        run: |
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.schedule.app"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.schedule.app"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF_FILE
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+
+              <application
+                  android:label="Расписание"
+                  android:icon="@android:drawable/ic_menu_recent"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".ScheduleService"
+                      android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property
+                          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="schedule_countdown" />
+                  </service>
+              </application>
+          </manifest>
+          EOF_FILE
+          mkdir -p app/src/main/java/com/schedule/app
+          cat > app/src/main/java/com/schedule/app/MainActivity.kt <<'EOF_FILE'
+          package com.schedule.app
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.Gravity
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import java.util.Calendar
+
+          class MainActivity : Activity() {
+              private val handler = Handler(Looper.getMainLooper())
+              private lateinit var title: TextView
+              private lateinit var body: TextView
+
+              private val tick = object : Runnable {
+                  override fun run() {
+                      val (t, b) = Schedule.status(Calendar.getInstance())
+                      title.text = t
+                      body.text = b
+                      handler.postDelayed(this, 1000)
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val pad = (24 * resources.displayMetrics.density).toInt()
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      setPadding(pad, pad, pad, pad)
+                  }
+                  title = TextView(this).apply { textSize = 24f }
+                  body = TextView(this).apply { textSize = 18f; setPadding(0, pad / 2, 0, pad) }
+                  val start = Button(this).apply {
+                      text = "Запустить уведомление"
+                      setOnClickListener { startNotification() }
+                  }
+                  val stop = Button(this).apply {
+                      text = "Остановить"
+                      setOnClickListener { startService(Intent(this@MainActivity, ScheduleService::class.java).setAction(ScheduleService.ACTION_STOP)) }
+                  }
+                  root.addView(title); root.addView(body); root.addView(start); root.addView(stop)
+                  setContentView(root)
+                  startNotification()
+              }
+
+              private fun startNotification() {
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+                  }
+                  startForegroundService(Intent(this, ScheduleService::class.java))
+              }
+
+              override fun onResume() { super.onResume(); handler.post(tick) }
+              override fun onPause() { handler.removeCallbacks(tick); super.onPause() }
+          }
+          EOF_FILE
+          mkdir -p app/src/main/java/com/schedule/app
+          cat > app/src/main/java/com/schedule/app/Schedule.kt <<'EOF_FILE'
+          package com.schedule.app
+
+          import java.util.Calendar
+
+          object Schedule {
+              private fun m(h: Int, mi: Int) = h * 60 + mi
+
+              class Lesson(val n: Int, val name: String, val room: String, val start: Int, val end: Int)
+
+              private val bellsMon = listOf(
+                  m(8, 15) to m(8, 55), m(9, 0) to m(9, 40), m(9, 50) to m(10, 30), m(10, 45) to m(11, 25),
+                  m(11, 30) to m(12, 10), m(12, 15) to m(12, 55), m(13, 0) to m(13, 40)
+              )
+              private val bellsTue = listOf(
+                  m(8, 0) to m(8, 40), m(8, 45) to m(9, 25), m(9, 35) to m(10, 15), m(10, 30) to m(11, 10),
+                  m(11, 20) to m(12, 0), m(12, 5) to m(12, 45), m(12, 50) to m(13, 30), m(13, 35) to m(14, 15)
+              )
+
+              // номер урока, предмет, кабинет
+              private val days: Map<Int, List<Triple<Int, String, String>>> = mapOf(
+                  1 to listOf(Triple(1, "История", "18"), Triple(2, "Алгебра", "30"), Triple(3, "Химия", "26"),
+                      Triple(4, "Англ.яз", "34/23"), Triple(5, "Рус.яз", "31"), Triple(6, "Эл. рус.яз", "31"), Triple(7, "Труд", "")),
+                  2 to listOf(Triple(3, "Биология", "14"), Triple(4, "Музыка", "20"), Triple(5, "Геометрия", "30"),
+                      Triple(6, "Физика", "13"), Triple(7, "География", "21"), Triple(8, "Литература", "31")),
+                  3 to listOf(Triple(2, "Алгебра", "30"), Triple(3, "Рус.яз", "31"), Triple(4, "Химия", "26"),
+                      Triple(5, "Физ-ра", ""), Triple(6, "История", "20"), Triple(7, "Черчение", "28"), Triple(8, "Англ.яз", "34/23")),
+                  4 to listOf(Triple(2, "Статистика", "19"), Triple(3, "Физика", "13"), Triple(4, "Биология", "14"),
+                      Triple(5, "Литература", "31"), Triple(6, "Алгебра", "30"), Triple(7, "История", "30")),
+                  5 to listOf(Triple(1, "География", "21"), Triple(2, "Рус.яз", "31"), Triple(3, "Геометрия", "30"),
+                      Triple(4, "Физ-ра", ""), Triple(5, "ОБЗР", "32"), Triple(6, "ИКТ", "33"), Triple(7, "Англ.яз", "34/23"))
+              )
+              private val dayNames = listOf("", "понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье")
+
+              private fun lessonsOf(day: Int): List<Lesson> {
+                  val bells = if (day == 1) bellsMon else bellsTue
+                  return (days[day] ?: emptyList()).map { (n, name, room) ->
+                      Lesson(n, name, room, bells[n - 1].first, bells[n - 1].second)
+                  }
+              }
+
+              private fun hhmm(x: Int) = "%02d:%02d".format(x / 60, x % 60)
+              private fun label(l: Lesson) = "${l.n} урок — ${l.name}" + if (l.room.isNotEmpty()) " (каб. ${l.room})" else ""
+              private fun mins(x: Double) = "${Math.max(1, Math.ceil(x).toInt())} мин"
+
+              private fun nextSchoolDay(day: Int): String {
+                  for (i in 1..7) {
+                      val d = (day - 1 + i) % 7 + 1
+                      if (days.containsKey(d)) {
+                          val first = lessonsOf(d)[0]
+                          val whenText = if (i == 1) "завтра" else dayNames[d]
+                          return "Дальше: $whenText, ${label(first)}, в ${hhmm(first.start)}"
+                      }
+                  }
+                  return ""
+              }
+
+              /** Возвращает заголовок и текст уведомления */
+              fun status(now: Calendar): Pair<String, String> {
+                  val day = (now.get(Calendar.DAY_OF_WEEK) + 5) % 7 + 1 // 1 = понедельник ... 7 = воскресенье
+                  val min = now.get(Calendar.HOUR_OF_DAY) * 60 + now.get(Calendar.MINUTE) + now.get(Calendar.SECOND) / 60.0
+                  val l = lessonsOf(day)
+                  if (l.isEmpty()) return "Выходной" to nextSchoolDay(day)
+
+                  if (day == 1 && min >= m(7, 50) && min < m(8, 10))
+                      return "Разговоры о важном" to "До конца: ${mins(m(8, 10) - min)}\nДальше: ${label(l[0])}"
+
+                  if (min < l[0].start)
+                      return "До начала уроков" to "Осталось: ${mins(l[0].start - min)}\nДальше: ${label(l[0])}"
+
+                  for (i in l.indices) {
+                      val cur = l[i]
+                      val nxt = l.getOrNull(i + 1)
+                      if (min >= cur.start && min < cur.end)
+                          return label(cur) to "До конца урока: ${mins(cur.end - min)}\n" +
+                              (if (nxt != null) "Дальше: ${label(nxt)}" else "Это последний урок")
+                      if (nxt != null && min >= cur.end && min < nxt.start)
+                          return "Перемена" to "До конца перемены: ${mins(nxt.start - min)}\nДальше: ${label(nxt)}"
+                  }
+                  return "Уроки закончились" to nextSchoolDay(day)
+              }
+          }
+          EOF_FILE
+          mkdir -p app/src/main/java/com/schedule/app
+          cat > app/src/main/java/com/schedule/app/ScheduleService.kt <<'EOF_FILE'
+          package com.schedule.app
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.content.IntentFilter
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import java.util.Calendar
+
+          class ScheduleService : Service() {
+              private val handler = Handler(Looper.getMainLooper())
+              private val ticker = object : Runnable {
+                  override fun run() {
+                      update()
+                      handler.postDelayed(this, 30_000)
+                  }
+              }
+              private val receiver = object : BroadcastReceiver() {
+                  override fun onReceive(c: Context?, i: Intent?) = update()
+              }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(
+                      NotificationChannel(CHANNEL, "Расписание", NotificationManager.IMPORTANCE_LOW)
+                  )
+                  val f = IntentFilter().apply {
+                      addAction(Intent.ACTION_TIME_TICK)
+                      addAction(Intent.ACTION_SCREEN_ON)
+                      addAction(Intent.ACTION_USER_PRESENT)
+                  }
+                  registerReceiver(receiver, f)
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == ACTION_STOP) {
+                      stopForeground(STOP_FOREGROUND_REMOVE)
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  startForeground(ID, build())
+                  handler.removeCallbacks(ticker)
+                  handler.post(ticker)
+                  return START_STICKY
+              }
+
+              override fun onDestroy() {
+                  handler.removeCallbacks(ticker)
+                  unregisterReceiver(receiver)
+                  super.onDestroy()
+              }
+
+              private fun update() {
+                  getSystemService(NotificationManager::class.java).notify(ID, build())
+              }
+
+              private fun build(): Notification {
+                  val (title, body) = Schedule.status(Calendar.getInstance())
+                  val open = PendingIntent.getActivity(
+                      this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
+                  )
+                  val stop = PendingIntent.getService(
+                      this, 1, Intent(this, ScheduleService::class.java).setAction(ACTION_STOP), PendingIntent.FLAG_IMMUTABLE
+                  )
+                  return Notification.Builder(this, CHANNEL)
+                      .setSmallIcon(android.R.drawable.ic_menu_recent)
+                      .setContentTitle(title)
+                      .setContentText(body.lines().first())
+                      .setStyle(Notification.BigTextStyle().bigText(body))
+                      .setOngoing(true)
+                      .setOnlyAlertOnce(true)
+                      .setShowWhen(false)
+                      .setContentIntent(open)
+                      .addAction(Notification.Action.Builder(null, "Остановить", stop).build())
+                      .build()
+              }
+
+              companion object {
+                  const val CHANNEL = "schedule"
+                  const val ID = 1
+                  const val ACTION_STOP = "com.schedule.app.STOP"
+              }
+          }
+          EOF_FILE
+          cat > build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_FILE
+          cat > gradle.properties <<'EOF_FILE'
+          org.gradle.jvmargs=-Xmx2g
+          android.nonTransitiveRClass=true
+          EOF_FILE
+          cat > settings.gradle.kts <<'EOF_FILE'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "SchedulePro"
+          include(":app")
+          EOF_FILE
+          gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Raspisanie-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
